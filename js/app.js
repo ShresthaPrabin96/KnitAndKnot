@@ -26,7 +26,7 @@ const SUPABASE_HEADERS = {
 
 const asset = (path) => "./assets/" + path;
 const esc = (value) => String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const validPages = ["home", "shop", "product", "cart", "login", "about", "contact"];
+const validPages = ["home", "shop", "product", "cart", "login", "payment", "confirmation", "about", "contact"];
 
 const filters = ["All Products", "Dolls", "Crochet Flowers", "Keyrings", "Dresses", "Sweaters"];
 const sampleCart = [
@@ -77,6 +77,10 @@ const state = {
   lightbox: false
 };
 
+function confirmationOrderId() {
+  const hashQuery = location.hash.split("?")[1] || "";
+  return new URLSearchParams(hashQuery).get("order");
+}
 
 if (!validPages.includes(state.page)) state.page = "home";
 
@@ -384,6 +388,146 @@ function orderRows() {
   return rows.map((product) => '<div class="order-row">' + picture(product) + '<div><strong>' + product.name + '</strong><small>Qty: ' + product.quantity + '</small></div><b>' + money(product.price * product.quantity) + '</b></div>').join("");
 }
 
+const PAY_METHODS = { card: "Card", esewa: "eSewa QR", bank: "Bank QR" };
+const ADVANCE_SHARE = 0.3;
+const advanceAmount = () => Math.round(total() * ADVANCE_SHARE);
+const amountDueNow = () => state.payment === "cash" ? advanceAmount() : total();
+
+function payViaTabs() {
+  return '<div class="pay-methods" role="radiogroup" aria-label="Pay using">' +
+    Object.keys(PAY_METHODS).map((key) => '<label class="pay-method ' + (state.payVia === key ? "selected" : "") + '"><input type="radio" name="payvia" value="' + key + '" ' + (state.payVia === key ? "checked" : "") + '><span>' + PAY_METHODS[key] + '</span></label>').join("") +
+    '</div>';
+}
+
+function cardForm() {
+  const field = (key, label, placeholder, extra = "", wide = false) =>
+    '<label' + (wide ? ' class="wide"' : "") + '>' + label + '<input data-card="' + key + '" autocomplete="off" placeholder="' + placeholder + '" value="' + esc(state.card[key]) + '" ' + extra + '></label>';
+  return '<div class="payment-form">' +
+    field("number", "Card number", "1234 5678 9012 3456", 'inputmode="numeric" maxlength="23"', true) +
+    field("name", "Name on card", "Your name", 'maxlength="40"') +
+    field("expiry", "Expiry date", "MM / YY", 'inputmode="numeric" maxlength="7"') +
+    field("cvv", "CVV", "123", 'inputmode="numeric" maxlength="4"') +
+    '</div><p class="pay-hint">Your card details are only checked on this device and are never stored.</p>';
+}
+
+function qrPanel(kind) {
+  const info = {
+    esewa: { title: "Pay with eSewa", file: "esewa-qr.png", steps: ["Open the eSewa app and tap Scan", "Scan this QR code", "Pay the amount shown below", "Come back and press “I’ve Completed the Payment”"] },
+    bank: { title: "Pay with Bank QR", file: "bank-qr.png", steps: ["Open your mobile banking app", "Choose QR / Scan to Pay and scan this code", "Pay the amount shown below", "Come back and press “I’ve Completed the Payment”"] }
+  }[kind];
+  return '<div class="qr-panel"><img src="' + asset("payment/" + info.file) + '" alt="' + info.title + ' QR code">' +
+    '<div class="qr-copy"><strong>' + info.title + '</strong><p class="qr-amount">Amount to pay: <b>' + money(amountDueNow()) + '</b></p>' +
+    '<ol>' + info.steps.map((step) => '<li>' + step + '</li>').join("") + '</ol>' +
+    '</div></div>';
+}
+
+function validateCard() {
+  const number = state.card.number.replace(/\s+/g, "");
+  if (!/^\d{13,19}$/.test(number)) return "Enter a valid card number (digits only).";
+  if (!state.card.name.trim()) return "Enter the name on the card.";
+  const expiry = state.card.expiry.match(/^\s*(\d{1,2})\s*\/\s*(\d{2})\s*$/);
+  if (!expiry || Number(expiry[1]) < 1 || Number(expiry[1]) > 12) return "Enter the expiry date as MM / YY.";
+  if (new Date(2000 + Number(expiry[2]), Number(expiry[1]), 1) <= new Date()) return "This card has expired.";
+  if (!/^\d{3,4}$/.test(state.card.cvv)) return "Enter the 3 or 4 digit CVV.";
+  return "";
+}
+
+function submitPayment() {
+  if (state.processing || !state.payment || !cartRows().length) return;
+  state.payError = "";
+  state.processing = "Preparing your secure eSewa payment…";
+  render();
+  fetch(SUPABASE_URL + "/functions/v1/create-esewa-payment", {
+    method: "POST",
+    headers: { ...SUPABASE_HEADERS, "Content-Type": "application/json" },
+    body: JSON.stringify({ items: state.cart })
+  }).then(async (response) => {
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Could not start eSewa payment.");
+    const form = document.createElement("form");
+    form.method = "POST";
+    form.action = result.gateway_url;
+    Object.entries(result.fields).forEach(([name, value]) => {
+      const input = document.createElement("input");
+      input.type = "hidden"; input.name = name; input.value = value; form.appendChild(input);
+    });
+    document.body.appendChild(form);
+    form.submit();
+  }).catch((error) => {
+    state.processing = "";
+    state.payError = error.message || "Could not connect to the payment service.";
+    render();
+  });
+}
+
+function finishOrder() {
+  if (!state.processing) return;
+  const rows = cartRows();
+  const paid = amountDueNow();
+  const order = {
+    number: "KNK" + Math.floor(10000 + Math.random() * 89999),
+    date: new Date().toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" }),
+    items: rows.map((row) => ({ name: row.name, quantity: row.quantity, price: row.price })),
+    shipping: shipping(),
+    total: total(),
+    method: state.payment,
+    via: state.payVia,
+    paid,
+    remaining: total() - paid
+  };
+  try {
+    localStorage.setItem("knit-knot-last-order", JSON.stringify(order));
+    const history = JSON.parse(localStorage.getItem("knit-knot-orders")) || [];
+    history.push(order);
+    localStorage.setItem("knit-knot-orders", JSON.stringify(history));
+  } catch { /* storage unavailable: the order still shows on screen */ }
+  state.lastOrder = order;
+  state.cart = [];
+  saveCart();
+  state.card = { number: "", name: "", expiry: "", cvv: "" };
+  state.processing = "";
+  state.payment = "";
+  go("confirmation");
+}
+
+function paymentPage() {
+  if (!cartRows().length) return '<main class="page"><section class="empty-cart"><h1 class="display">Your cart is empty</h1><p>Choose a handmade item before checkout.</p><button class="btn btn-primary" data-page="shop">Go to Shop</button></section></main>';
+  const onlineSelected = state.payment === "online";
+  const buttonLabel = onlineSelected ? "Continue to eSewa" : "Choose eSewa to continue";
+  return '<main class="page"><p class="crumbs">Home <span>›</span> Cart <span>›</span> <b style="color:var(--coral)">Payment</b></p><h1 class="page-title display">Secure Payment</h1><p class="muted" style="margin-top:-20px;margin-bottom:27px">Choose your preferred payment method.</p>' +
+    '<div class="checkout-layout"><section><div class="checkout-panel"><h2>Order Summary <button class="text-link" data-page="cart" style="float:right;font-size:10px">Edit Cart</button></h2>' + orderRows() +
+    '<div class="order-totals"><div class="summary-line"><span>Subtotal (' + cartCount() + ' items)</span><b>' + money(subtotal()) + '</b></div><div class="summary-line"><span>Shipping</span><b>' + money(shipping()) + '</b></div><div class="summary-total">Total <span>' + money(total()) + '</span></div></div></div></section>' +
+    '<form class="checkout-panel" id="payment-form" data-form="payment" novalidate><h2>Choose Payment Method</h2><div style="padding:17px">' +
+      '<label class="payment-option ' + (onlineSelected ? "selected" : "") + '"><input type="radio" name="payment" value="online" ' + (onlineSelected ? "checked" : "") + '> <strong>Pay securely with eSewa</strong><small>You will be redirected to eSewa to complete this payment.</small></label>' +
+      (state.payment ? '<div class="pay-section"><h3>Pay ' + money(total()) + ' now using eSewa</h3><p class="pay-hint">Your order is confirmed only after eSewa and our server verify the transaction.</p>' +
+        (state.payError ? '<p class="pay-error" role="alert">' + state.payError + '</p>' : '') + '</div>' : '') +
+    '</div></form></div>' +
+    '<div class="checkout-actions"><button class="btn btn-ghost small-button" data-page="cart" type="button">← Back to Cart</button><button class="btn btn-primary" type="submit" form="payment-form"' + (state.payment ? "" : " disabled") + '>♧ &nbsp; ' + buttonLabel + '</button></div>' +
+    (state.processing ? '<div class="pay-overlay" role="alert" aria-live="assertive"><div class="pay-dialog"><div class="pay-spinner"></div><p>' + state.processing + '</p></div></div>' : '') +
+    '</main>';
+}
+
+function confirmationPage() {
+  const order = state.lastOrder;
+  if (!order) return '<main class="page"><section class="empty-cart"><h1 class="display">No recent order</h1><p>Place an order and its summary will appear here.</p><button class="btn btn-primary" data-page="shop">Go to Shop</button></section></main>';
+  const via = PAY_METHODS[order.via] || "";
+  const cash = order.method === "cash";
+  const paymentRows = cash
+    ? '<div class="confirm-detail"><span>◉ Cash on Delivery (COD)</span><strong>Advance paid via ' + via + '</strong></div>' +
+      '<div class="confirm-detail"><span>Advance paid now</span><strong>' + money(order.paid) + '</strong></div>' +
+      '<div class="confirm-detail"><span>Remaining Amount to Pay on Delivery</span><strong>' + money(order.remaining) + '</strong></div>'
+    : '<div class="confirm-detail"><span>◉ Online Payment</span><strong>Paid in full via ' + via + '</strong></div>' +
+      '<div class="confirm-detail"><span>Amount paid</span><strong>' + money(order.paid) + '</strong></div>';
+  const lastStep = cash ? "You will pay the remaining amount on delivery." : "Your payment is complete. Nothing more to pay.";
+  return '<main class="page"><p class="crumbs">Home <span>›</span> <b style="color:var(--coral)">Order Confirmed</b></p><section class="confirm"><div class="confirmation-heading"><div class="success-mark">✓</div><h1 class="display">Thank You for Your Order!</h1><p>Your order has been placed successfully.</p></div>' +
+    '<section class="confirm-card"><div class="confirm-detail"><span>Order Number</span><strong>#' + esc(order.number) + '</strong></div><div class="confirm-detail"><span>Order Date</span><strong>' + esc(order.date) + '</strong></div><h3>Payment Method</h3>' + paymentRows +
+    '<h3>Order Summary</h3>' + order.items.map((item) => '<div class="confirm-detail"><span>' + esc(item.name) + ' &nbsp; × ' + item.quantity + '</span><strong>' + money(item.price * item.quantity) + '</strong></div>').join("") +
+    '<div class="confirm-detail"><span>Shipping</span><strong>' + money(order.shipping) + '</strong></div><div class="confirm-detail"><strong>Total</strong><strong>' + money(order.total) + '</strong></div>' +
+    '<div class="confirm-buttons"><button class="btn btn-ghost" data-page="shop">Continue Shopping</button><button class="btn btn-primary" data-action="order-history">View My Orders</button></div></section>' +
+    '<aside><section class="confirm-card"><h2 class="display">What Happens Next?</h2><div class="next-steps"><div class="next-step"><b>♧</b><span>We will confirm your order soon.</span></div><div class="next-step"><b>♧</b><span>Your order will be packed with care.</span></div><div class="next-step"><b>♧</b><span>You can track your order status in My Orders.</span></div><div class="next-step"><b>♡</b><span>' + lastStep + '</span></div></div></section>' +
+    '<section class="confirm-card" style="margin-top:17px"><h2 class="display">Need Help?</h2><p class="muted" style="margin-top:10px;font-size:11px;line-height:1.7">We are here for you!<br>☎ +977 9800000000<br>✉ support@knitandknot.com</p></section></aside></section></main>';
+}
+
 function aboutPage() {
   const values = [
     [icon("heart"), "Handmade with care", "Every piece is crocheted stitch by stitch, never mass-produced."],
@@ -433,12 +577,28 @@ function render() {
     product: detailPage,
     cart: cartPage,
     login: loginPage,
+    payment: paymentPage,
+    confirmation: confirmationPage,
     about: aboutPage,
     contact: contactPage
   };
   app.innerHTML = '<div class="site-shell">' + (state.page === "login" ? "" : header()) + pages[state.page]() + '</div>';
   syncHeroHeight();
   document.title = "Knit & Knot" + (state.page === "home" ? "" : " | " + state.page[0].toUpperCase() + state.page.slice(1));
+  if (state.page === "confirmation" && confirmationOrderId() && state.loadedConfirmationId !== confirmationOrderId()) loadConfirmedOrder(confirmationOrderId());
+}
+
+async function loadConfirmedOrder(orderId) {
+  try {
+    state.loadedConfirmationId = orderId;
+    const response = await fetch(SUPABASE_URL + "/functions/v1/get-order", { method: "POST", headers: { ...SUPABASE_HEADERS, "Content-Type": "application/json" }, body: JSON.stringify({ order_id: orderId }) });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error);
+    const order = result.order;
+    state.lastOrder = { number: order.order_number, date: new Date(order.created_at).toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" }), items: order.items.map((item) => ({ name: item.name, quantity: item.quantity, price: item.price })), shipping: Number(order.shipping), total: Number(order.total), method: "online", via: "esewa", paid: Number(order.total), remaining: 0 };
+    localStorage.setItem("knit-knot-last-order", JSON.stringify(state.lastOrder));
+    render();
+  } catch (error) { state.loadedConfirmationId = ""; console.error("Could not load confirmed order", error); }
 }
 
 function showToast(message) {
@@ -449,7 +609,6 @@ function showToast(message) {
 }
 
 function go(page) {
-  if (!validPages.includes(page)) { showToast("This page is coming soon."); return; }
   if (page !== state.page) state.previousPage = state.page;
   state.page = page;
   location.hash = page;
@@ -586,6 +745,21 @@ app.addEventListener("change", (event) => {
     state.sort = event.target.value;
     render();
   }
+  if (event.target.name === "payment") {
+    state.payment = event.target.value;
+    state.payError = "";
+    render();
+  }
+  if (event.target.name === "payvia") {
+    state.payVia = event.target.value;
+    state.payError = "";
+    render();
+  }
+});
+
+app.addEventListener("input", (event) => {
+  const field = event.target.dataset.card;
+  if (field) state.card[field] = event.target.value;
 });
 
 app.addEventListener("submit", (event) => {
@@ -594,6 +768,7 @@ app.addEventListener("submit", (event) => {
     showToast("Welcome back! You are signed in.");
     go("shop");
   }
+  if (event.target.dataset.form === "payment") submitPayment();
   if (event.target.dataset.form === "contact") {
     showToast("Thank you! Your message has been received.");
     render();
